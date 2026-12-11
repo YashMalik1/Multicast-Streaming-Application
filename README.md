@@ -1,4 +1,33 @@
 ## Internet-Radio-Multicasting-Multimedia-Over-IP
+This application uses separate TCP control ports and UDP multicast media:
+
+- Sender registration and heartbeat: TCP `23007`
+- Receiver station list and watch/leave control: TCP `23008`
+- Media: MPEG-TS over UDP at each sender's configured multicast IP and port
+
+Build:
+
+```bash
+./compile.sh
+```
+
+Run:
+
+```bash
+./tracker
+./sender <tracker_ip> 23007 <video_file> "<station_name>" "<description>" <multicast_ip> <multicast_port>
+./receiver <tracker_ip> 23008
+```
+
+Example:
+
+```bash
+./sender 127.0.0.1 23007 Up.mp4 "Video One" "First live station" 127.0.0.1 8888
+./sender 127.0.0.1 23007 Up.mp4 "Video Two" "Second live station" 127.0.0.1 8889
+./receiver 127.0.0.1 23008
+```
+
+FFmpeg and ffplay must be installed and the operating system must route traffic for the selected multicast range.
 This project will function as follows:
 
 1. The client will initiate a join request to the server to join the multicast group.

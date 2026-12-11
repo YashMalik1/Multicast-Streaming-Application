@@ -1,146 +1,156 @@
-#include <iostream>
-#include <cstring>
-#include <thread>
-#include <string>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <cstdlib>
-#include <unistd.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <thread>
+
 #include "streaminfo.cpp"
-#include <fstream>
 
-#define MULTICAST_IP "239.0.0.1"
-#define PORT 8888
-#define BUFFER_SIZE 32000
+static std::atomic<bool> senderRunning(true);
 
-StreamInfo stream("0.0.0.0", 0, "video1", "videoDescription", MULTICAST_IP, PORT);
-
-void handlerTracker(const std::string& ip_address, const int port)
+static bool sendAll(int socketFd, const std::string &message)
 {
-  int sockfd;
-  struct sockaddr_in tracker_addr;
-
-  // Create socket
-  sockfd = socket(AF_INET, SOCK_STREAM, 0);
-  if (sockfd < 0)
+  size_t sent = 0;
+  while (sent < message.size())
   {
-    perror("Failed to create socket");
+    ssize_t result = send(socketFd, message.data() + sent, message.size() - sent, 0);
+    if (result <= 0)
+      return false;
+    sent += static_cast<size_t>(result);
   }
+  return true;
+}
 
-  // Set up the tracker address
-  memset(&tracker_addr, 0, sizeof(tracker_addr));
-  tracker_addr.sin_family = AF_INET;
-  tracker_addr.sin_port = htons(port);
-  tracker_addr.sin_addr.s_addr = inet_addr(ip_address.c_str());
-
-  // Connect to the tracker
-  if (connect(sockfd, (struct sockaddr *)&tracker_addr, sizeof(tracker_addr)) < 0)
+static void handlerTracker(const std::string &trackerIp, int trackerPort,
+                           StreamInfo stream)
+{
+  while (senderRunning)
   {
-    perror("Failed to connect to tracker");
-  }
-
-  // Send the existence message
-  std::string message = stream.encode() + "\n";
-  if (send(sockfd, message.c_str(), message.length(), 0) < 0)
-  {
-    perror("Failed to send message");
-  }
-
-  // sendHeartbeat
-  while (true)
-  {
-    std::string heartbeat = "heartbeat\n";
-    std::cout << "Sending heartbeat to " << ip_address << ":" << port << std::endl;
-    if (send(sockfd, heartbeat.c_str(), heartbeat.length(), 0) < 0)
+    int socketFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (socketFd < 0)
     {
-      perror("Failed to send heartbeat");
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      continue;
     }
-    sleep(2);
+
+    sockaddr_in trackerAddr{};
+    trackerAddr.sin_family = AF_INET;
+    trackerAddr.sin_port = htons(trackerPort);
+    if (inet_pton(AF_INET, trackerIp.c_str(), &trackerAddr.sin_addr) <= 0)
+    {
+      close(socketFd);
+      std::cerr << "Invalid tracker IP: " << trackerIp << std::endl;
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      continue;
+    }
+
+    if (connect(socketFd, reinterpret_cast<sockaddr *>(&trackerAddr), sizeof(trackerAddr)) < 0)
+    {
+      close(socketFd);
+      std::cerr << "Tracker unavailable; retrying on " << trackerIp << ":" << trackerPort << std::endl;
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      continue;
+    }
+
+    if (!sendAll(socketFd, stream.encode() + "\n"))
+    {
+      close(socketFd);
+      continue;
+    }
+    std::cout << "Registered station " << stream.getName()
+              << " at " << stream.getStreamingIpAddress() << ":"
+              << stream.getStreamingPort() << std::endl;
+
+    while (senderRunning)
+    {
+      if (!sendAll(socketFd, "heartbeat\n"))
+      {
+        std::cerr << "Tracker connection lost; re-registering" << std::endl;
+        break;
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    close(socketFd);
   }
 }
 
 int main(int argc, char *argv[])
 {
-  if (argc != 3)
+  if (argc != 8)
   {
-    std::cerr << "Usage: " << argv[0] << " <ip_address> <port>" << std::endl;
-    return -1;
-  }
-
-  std::string ip_address = argv[1];
-  int port = atoi(argv[2]);
-
-  std::thread trackerThread(handlerTracker, ip_address, port);
-
-  int sockfd;
-  struct sockaddr_in multicast_addr;
-
-  // Create socket
-  sockfd = socket(AF_INET, SOCK_DGRAM, 0);
-  if (sockfd < 0)
-  {
-    perror("Failed to create socket");
-    return -1;
-  }
-
-  // Set the multicast TTL
-  unsigned char multicastTTL = 1; // Set according to your network's requirement
-  if (setsockopt(sockfd, IPPROTO_IP, IP_MULTICAST_TTL, &multicastTTL, sizeof(multicastTTL)) < 0)
-  {
-    std::cerr << "Error setting multicast TTL" << std::endl;
+    std::cerr << "Usage: " << argv[0]
+              << " <tracker_ip> <tracker_port> <video_file> <name> "
+                 "<description> <multicast_ip> <multicast_port>"
+              << std::endl;
     return 1;
   }
 
-  // Set up the multicast destination address
-  memset(&multicast_addr, 0, sizeof(multicast_addr));
-  multicast_addr.sin_family = AF_INET;
-  multicast_addr.sin_addr.s_addr = inet_addr(MULTICAST_IP);
-  multicast_addr.sin_port = htons(PORT);
-
-  std::ifstream file("Up.mp4", std::ios::binary | std::ios::ate);
-  if (!file.is_open())
+  const std::string trackerIp = argv[1];
+  int trackerPort = 0;
+  try
   {
-    std::cerr << "Failed to open file" << std::endl;
-    return -1;
+    trackerPort = std::stoi(argv[2]);
+  }
+  catch (...)
+  {
+    std::cerr << "Invalid tracker port" << std::endl;
+    return 1;
+  }
+  const std::string videoFile = argv[3];
+  const std::string name = argv[4];
+  const std::string description = argv[5];
+  const std::string multicastIp = argv[6];
+  int multicastPort = 0;
+  try
+  {
+    multicastPort = std::stoi(argv[7]);
+  }
+  catch (...)
+  {
+    std::cerr << "Invalid multicast port" << std::endl;
+    return 1;
   }
 
-  std::streamsize size = file.tellg();
-  file.seekg(0, std::ios::beg);
+  StreamInfo stream("0.0.0.0", 0, name, description, multicastIp, multicastPort);
+  std::thread trackerThread(handlerTracker, trackerIp, trackerPort, stream);
 
-  char *buffer = new char[BUFFER_SIZE];
-  
-  while (!file.eof())
+  pid_t ffmpegPid = fork();
+  if (ffmpegPid == 0)
   {
-    file.read(buffer, BUFFER_SIZE);
-    if (sendto(sockfd, buffer, BUFFER_SIZE, 0, (struct sockaddr *)&multicast_addr, sizeof(multicast_addr)) < 0)
-    {
-      perror("Failed to send message");
-      close(sockfd);
-      return -1;
-    }
-    // std::cout << "Message sent to multicast group." << std::endl;
-    std::this_thread::sleep_for(std::chrono::milliseconds(5000)); // Wait for 2 seconds before sending the next message
+    const std::string url = "udp://" + multicastIp + ":" + std::to_string(multicastPort) +
+                           "?pkt_size=1316&localaddr=127.0.0.1";
+    execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "warning",
+           "-re", "-i", videoFile.c_str(), "-map", "0:v:0", "-map", "0:a?",
+           "-c:v", "copy", "-c:a", "copy", "-f", "mpegts", url.c_str(),
+           static_cast<char *>(nullptr));
+    std::cerr << "Unable to start ffmpeg: " << strerror(errno) << std::endl;
+    _exit(127);
+  }
+  if (ffmpegPid < 0)
+  {
+    std::cerr << "Unable to fork ffmpeg" << std::endl;
+    senderRunning = false;
+    trackerThread.join();
+    return 1;
   }
 
-  file.close();
+  int status = 0;
+  waitpid(ffmpegPid, &status, 0);
+  senderRunning = false;
+  trackerThread.join();
 
-  // // Sender loop
-  // while (true)
-  // {
-  //   const char *message = "Hello, multicast group!";
-  //   if (sendto(sockfd, message, strlen(message), 0, (struct sockaddr *)&multicast_addr, sizeof(multicast_addr)) < 0)
-  //   {
-  //     perror("Failed to send message");
-  //     close(sockfd);
-  //     return -1;
-  //   }
-
-  //   std::cout << "Message sent to multicast group." << std::endl;
-  //   sleep(2); // Wait for 2 seconds before sending the next message
-  // }
-
-  close(sockfd);
-  return 0;
+  if (!WIFEXITED(status) || WEXITSTATUS(status) == 127)
+  {
+    std::cerr << "FFmpeg stream ended unexpectedly" << std::endl;
+  }
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 }

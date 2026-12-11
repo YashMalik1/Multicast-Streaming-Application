@@ -5,6 +5,7 @@
 #include <vector>
 #include <set>
 #include <ctime>
+#include <sstream>
 
 class StreamInfo
 {
@@ -59,36 +60,133 @@ public:
 
   StreamInfo(const std::string &encoded)
   {
-    int pos = 0;
-    int divider = encoded.find_first_of(" ", pos);
-    ipAddress = encoded.substr(pos, divider - pos);
-    pos = divider + 1;
-
-    divider = encoded.find_first_of(" ", pos);
-    port = std::stoi(encoded.substr(pos, divider - pos));
-    pos = divider + 1;
-
-    divider = encoded.find_first_of(" ", pos);
-    name = encoded.substr(pos, divider - pos);
-    pos = divider + 1;
-
-    divider = encoded.find_first_of(" ", pos);
-    description = encoded.substr(pos, divider - pos);
-    pos = divider + 1;
-
-    divider = encoded.find_first_of(" ", pos);
-    streamingIP = encoded.substr(pos, divider - pos);
-    pos = divider + 1;
-
-    streamingPort = std::stoi(encoded.substr(pos));
-
+    ipAddress = "0.0.0.0";
+    port = 0;
+    name = "";
+    description = "";
+    streamingIP = "0.0.0.0";
+    streamingPort = 0;
     viewers = {};
     lastHeartbeat = time(NULL);
+
+    std::istringstream iss(encoded);
+    std::string fields[6];
+    int fieldCount = 0;
+    while (fieldCount < 6 && iss >> fields[fieldCount])
+      ++fieldCount;
+
+    if (fieldCount == 6)
+    {
+      try
+      {
+        ipAddress = unescape(fields[0]);
+        port = std::stoi(unescape(fields[1]));
+        name = unescape(fields[2]);
+        description = unescape(fields[3]);
+        streamingIP = unescape(fields[4]);
+        streamingPort = std::stoi(unescape(fields[5]));
+        viewers = {};
+        lastHeartbeat = time(NULL);
+        return;
+      }
+      catch (const std::exception &)
+      {
+      }
+    }
+
+    try
+    {
+      size_t pos = 0;
+      size_t divider = encoded.find(' ', pos);
+      if (divider == std::string::npos) throw std::runtime_error("short legacy record");
+      ipAddress = encoded.substr(pos, divider - pos);
+      pos = divider + 1;
+
+      divider = encoded.find(' ', pos);
+      if (divider == std::string::npos) throw std::runtime_error("short legacy record");
+      port = std::stoi(encoded.substr(pos, divider - pos));
+      pos = divider + 1;
+
+      divider = encoded.find(' ', pos);
+      if (divider == std::string::npos) throw std::runtime_error("short legacy record");
+      name = encoded.substr(pos, divider - pos);
+      pos = divider + 1;
+
+      divider = encoded.find(' ', pos);
+      if (divider == std::string::npos) throw std::runtime_error("short legacy record");
+      description = encoded.substr(pos, divider - pos);
+      pos = divider + 1;
+
+      divider = encoded.find(' ', pos);
+      if (divider == std::string::npos) throw std::runtime_error("short legacy record");
+      streamingIP = encoded.substr(pos, divider - pos);
+      pos = divider + 1;
+
+      streamingPort = std::stoi(encoded.substr(pos));
+      viewers = {};
+      lastHeartbeat = time(NULL);
+    }
+    catch (...)
+    {
+      ipAddress = "0.0.0.0";
+      port = 0;
+      name = "";
+      description = "";
+      streamingIP = "0.0.0.0";
+      streamingPort = 0;
+      viewers = {};
+      lastHeartbeat = time(NULL);
+    }
   }
 
   std::string encode() const
   {
-    return ipAddress + " " + std::to_string(port) + " " + name + " " + description + " " +
-           streamingIP + " " + std::to_string(streamingPort);
+    auto escape = [](const std::string &value) {
+      const char hex[] = "0123456789ABCDEF";
+      std::string out;
+      for (unsigned char c : value)
+      {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~')
+          out += static_cast<char>(c);
+        else
+        {
+          out += '%';
+          out += hex[c >> 4];
+          out += hex[c & 0x0f];
+        }
+      }
+      return out;
+    };
+    return escape(ipAddress) + " " + escape(std::to_string(port)) + " " + escape(name) + " " +
+           escape(description) + " " + escape(streamingIP) + " " +
+           escape(std::to_string(streamingPort));
+  }
+
+  static std::string unescape(const std::string &encoded)
+  {
+    std::string out;
+    for (size_t i = 0; i < encoded.size(); ++i)
+    {
+      if (encoded[i] == '%' && i + 2 < encoded.size())
+      {
+        auto hexValue = [](char c) {
+          if (c >= '0' && c <= '9') return c - '0';
+          if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+          if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+          return -1;
+        };
+        int high = hexValue(encoded[i + 1]);
+        int low = hexValue(encoded[i + 2]);
+        if (high >= 0 && low >= 0)
+        {
+          out += static_cast<char>((high << 4) | low);
+          i += 2;
+          continue;
+        }
+      }
+      out += encoded[i];
+    }
+    return out;
   }
 };
