@@ -16,18 +16,23 @@ Run:
 ```bash
 ./tracker
 ./sender <tracker_ip> 23007 <video_file> "<station_name>" "<description>" <multicast_ip> <multicast_port>
-./receiver <tracker_ip> 23008
+./receiver <tracker_ip> 23008 [receiver_name]
 ```
 
 Example:
 
 ```bash
-./sender 127.0.0.1 23007 Up.mp4 "Video One" "First live station" 127.0.0.1 8888
-./sender 127.0.0.1 23007 Up.mp4 "Video Two" "Second live station" 127.0.0.1 8889
-./receiver 127.0.0.1 23008
+./sender 127.0.0.1 23007 Up.mp4 "Video One" "First live station" 239.0.0.1 8888
+./sender 127.0.0.1 23007 Up.mp4 "Video Two" "Second live station" 239.0.0.2 8889
+./receiver 127.0.0.1 23008 "Living Room"
 ```
 
-FFmpeg and ffplay must be installed and the operating system must route traffic for the selected multicast range.
+Receiver names appear in the terminal output, GTK window titles, and FFplay window title. If omitted, the receiver uses `Receiver-<hostname>-<process_id>`.
+
+Get usage help with `./sender --help` or `./receiver --help`. The tracker accepts `./tracker --help`; while it is running, type `help`, `list`, or `exit`.
+
+FFmpeg and ffplay (with the `libx264` encoder) must be installed and the operating system must route traffic for the selected multicast range on a multicast-capable interface.
+Multiple receivers can watch the same station concurrently; the receiver sockets share the multicast port and each joins the group independently. Each multicast IP/port pair must have only one sender process on a machine; the sender now rejects local duplicates and stops its FFmpeg child when it receives Ctrl+C or SIGTERM.
 This project will function as follows:
 
 1. The client will initiate a join request to the server to join the multicast group.

@@ -28,6 +28,41 @@ std::vector<std::shared_ptr<StreamInfo>> streams;
 std::mutex trackerMutex;
 int trackerSocket = -1;
 std::string selectedStation;
+GtkWidget *playerPopup = nullptr;
+std::vector<GtkWidget *> showButtons;
+std::string receiverName;
+
+static void printReceiverHelp(const char *program)
+{
+  std::cout << "Usage: " << program
+            << " <tracker_ip> <tracker_port> [receiver_name]\n"
+               "Connect to the tracker and open the stream-selection window.\n"
+               "Click a station, then click Show to watch it. Close the watching "
+               "window to stop playback.\n"
+               "If receiver_name is omitted, a unique host-and-process name is used.\n"
+               "Use --help or help to display this message."
+            << std::endl;
+}
+
+static std::string makeDefaultReceiverName()
+{
+  char hostname[256] = {};
+  if (gethostname(hostname, sizeof(hostname) - 1) != 0 || hostname[0] == '\0')
+    std::strncpy(hostname, "unknown-host", sizeof(hostname) - 1);
+  return "Receiver-" + std::string(hostname) + "-" + std::to_string(getpid());
+}
+
+static void setShowButtonsEnabled(bool enabled)
+{
+  for (GtkWidget *button : showButtons)
+    gtk_widget_set_sensitive(button, enabled);
+}
+
+static void on_show_button_destroy(GtkWidget *button, gpointer)
+{
+  showButtons.erase(std::remove(showButtons.begin(), showButtons.end(), button),
+                    showButtons.end());
+}
 
 static bool sendAll(int socketFd, const std::string &message)
 {
@@ -119,7 +154,8 @@ static void handleTracker(const std::string &ipAddress, int port)
       std::lock_guard<std::mutex> lock(trackerMutex);
       trackerSocket = socketFd;
     }
-    std::cout << "Connected to tracker " << ipAddress << ":" << port << std::endl;
+    std::cout << "Receiver '" << receiverName << "' connected to tracker "
+              << ipAddress << ":" << port << std::endl;
 
     std::string pending;
     char buffer[BUFFER_SIZE];
@@ -157,18 +193,33 @@ static std::shared_ptr<StreamInfo> findStation(const std::string &name)
   return nullptr;
 }
 
-static void on_player_popup_destroy(GtkWidget *, gpointer)
+static void on_player_popup_destroy(GtkWidget *widget, gpointer)
 {
+  if (playerPopup != widget)
+    return;
+
+  playerPopup = nullptr;
   if (!selectedStation.empty())
   {
     sendTrackerControl("LEAVE\t" + selectedStation);
     selectedStation.clear();
   }
   VideoDataFeedManager::stop();
+  setShowButtonsEnabled(true);
+}
+
+static gboolean monitorPlayerPopup(gpointer)
+{
+  if (playerPopup && !VideoDataFeedManager::isRunning())
+    gtk_widget_destroy(playerPopup);
+  return G_SOURCE_CONTINUE;
 }
 
 static void on_show_button_clicked(GtkWidget *, gpointer userData)
 {
+  if (playerPopup)
+    return;
+
   const char *name = static_cast<const char *>(userData);
   if (!name)
     return;
@@ -184,21 +235,22 @@ static void on_show_button_clicked(GtkWidget *, gpointer userData)
     sendTrackerControl("LEAVE\t" + selectedStation);
 
   VideoDataFeedManager::stop();
-  VideoDataFeedManager::start(stream);
+  VideoDataFeedManager::start(stream, receiverName);
   selectedStation = stream->getName();
   sendTrackerControl("WATCH\t" + selectedStation);
 
-  GtkWidget *playerPopup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  playerPopup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
   gtk_window_set_title(GTK_WINDOW(playerPopup),
-                       ("Watching " + stream->getName()).c_str());
-  gtk_window_set_default_size(GTK_WINDOW(playerPopup), 320, 120);
+                       ("Watching " + stream->getName() + " - " +
+                        receiverName).c_str());
+  gtk_window_set_default_size(GTK_WINDOW(playerPopup), 360, 140);
   GtkWidget *label = gtk_label_new(
-      ("Live: " + stream->getName() + "\n" +
-       stream->getStreamingIpAddress() + ":" +
-       std::to_string(stream->getStreamingPort())).c_str());
+      ("Playing live video: " + stream->getName() +
+       "\nClose this window to stop playback.").c_str());
   gtk_container_add(GTK_CONTAINER(playerPopup), label);
   g_signal_connect(playerPopup, "destroy",
                    G_CALLBACK(on_player_popup_destroy), nullptr);
+  setShowButtonsEnabled(false);
   gtk_widget_show_all(playerPopup);
 }
 
@@ -217,7 +269,8 @@ static void on_row_selected(GtkListBox *, GtkListBoxRow *row, gpointer)
     return;
 
   GtkWidget *popup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(popup), "Stream Details");
+  gtk_window_set_title(GTK_WINDOW(popup),
+                       ("Stream Details - " + receiverName).c_str());
   gtk_window_set_default_size(GTK_WINDOW(popup), 320, 180);
 
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
@@ -240,6 +293,9 @@ static void on_row_selected(GtkListBox *, GtkListBoxRow *row, gpointer)
                          g_strdup(stream->getName().c_str()), g_free);
   g_signal_connect(show, "clicked", G_CALLBACK(on_show_button_clicked),
                    g_object_get_data(G_OBJECT(show), "station-name"));
+  g_signal_connect(show, "destroy", G_CALLBACK(on_show_button_destroy), nullptr);
+  showButtons.push_back(show);
+  gtk_widget_set_sensitive(show, playerPopup == nullptr);
   gtk_box_pack_start(GTK_BOX(vbox), show, false, false, 0);
   gtk_widget_show_all(popup);
 }
@@ -278,7 +334,8 @@ static void handleGTK(int *argc, char ***argv)
 {
   gtk_init(argc, argv);
   GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(window), "Select Stream");
+  gtk_window_set_title(GTK_WINDOW(window),
+                       ("Select Stream - " + receiverName).c_str());
   gtk_window_set_default_size(GTK_WINDOW(window), 420, 450);
 
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
@@ -287,21 +344,34 @@ static void handleGTK(int *argc, char ***argv)
   gtk_box_pack_start(GTK_BOX(vbox), listbox, true, true, 0);
   g_signal_connect(listbox, "row-selected", G_CALLBACK(on_row_selected), nullptr);
   g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
-  g_signal_connect(window, "destroy", G_CALLBACK(on_player_popup_destroy), nullptr);
 
   gtk_widget_show_all(window);
   updateListBox(listbox);
   g_timeout_add_seconds(2, updateListBox, listbox);
+  g_timeout_add(500, monitorPlayerPopup, nullptr);
   gtk_main();
 }
 
 int main(int argc, char *argv[])
 {
-  if (argc != 3)
+  if (argc == 2 &&
+      (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h" ||
+       std::string(argv[1]) == "help"))
   {
-    std::cerr << "Usage: " << argv[0] << " <tracker_ip> <23008>" << std::endl;
+    printReceiverHelp(argv[0]);
+    return 0;
+  }
+
+  if (argc < 3 || argc > 4)
+  {
+    printReceiverHelp(argv[0]);
     return 1;
   }
+
+  receiverName = argc == 4 && argv[3][0] != '\0'
+                     ? argv[3]
+                     : makeDefaultReceiverName();
+  std::cout << "Receiver identity: " << receiverName << std::endl;
 
   std::string trackerIp = argv[1];
   int trackerPort = 0;

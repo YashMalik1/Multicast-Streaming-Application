@@ -279,19 +279,51 @@ static void pruneStreams()
   }
 }
 
-int main()
+static void printTrackerHelp(const char *program)
 {
+  std::cout << "Usage: " << program << " [--help]\n"
+               "Runs the tracker directory. Sender registration listens on TCP "
+               "23007; receiver lists and watch/leave messages use TCP 23008.\n"
+               "Commands while running:\n"
+               "  help  Show this help\n"
+               "  list  List live stations and viewer counts\n"
+               "  exit  Stop the tracker\n"
+               "Use --help or help to display this message."
+            << std::endl;
+}
+
+int main(int argc, char *argv[])
+{
+  if (argc == 2 &&
+      (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h" ||
+       std::string(argv[1]) == "help"))
+  {
+    printTrackerHelp(argv[0]);
+    return 0;
+  }
+  if (argc != 1)
+  {
+    printTrackerHelp(argv[0]);
+    return 1;
+  }
+
   std::thread clientThread(handleClients);
   std::thread serverThread(handleServers);
   std::thread cleanupThread(pruneStreams);
 
   std::cout << "Tracker is running" << std::endl;
   std::cout << "Sender port: " << masterServerPort << "; receiver port: " << masterClientPort << std::endl;
+  std::cout << "Commands: help, list, exit" << std::endl;
   std::string input;
   while (std::getline(std::cin, input))
   {
     if (input == "exit")
       break;
+    if (input == "help")
+    {
+      printTrackerHelp(argv[0]);
+      continue;
+    }
     if (input == "list")
     {
       std::lock_guard<std::mutex> lock(streams_mutex);
@@ -301,6 +333,11 @@ int main()
                   << stream.getNumOfViewers() << "\t"
                   << stream.getStreamingIpAddress() << ":" << stream.getStreamingPort()
                   << "\t" << (stream.isAlive() ? "true" : "false") << std::endl;
+    }
+    else if (!input.empty())
+    {
+      std::cout << "Unknown command: " << input << " (type 'help' for commands)"
+                << std::endl;
     }
   }
 
