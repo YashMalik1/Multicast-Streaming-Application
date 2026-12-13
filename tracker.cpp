@@ -1,265 +1,349 @@
-#include <iostream>
-#include <string>
-#include <vector>
-#include <sys/types.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unordered_map>
-#include <set>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
-#include <thread>
+
+#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <cerrno>
 #include <ctime>
+#include <iostream>
 #include <mutex>
 #include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "streaminfo.cpp"
 
 #define masterClientPort 23008
 #define masterServerPort 23007
-#define BUFFER_SIZE 1024
+#define BUFFER_SIZE 4096
 
-std::vector<StreamInfo> streams; // List of all streams
-std::mutex streams_mutex;        // Mutex for protecting the streams vector
+std::vector<StreamInfo> streams;
+std::mutex streams_mutex;
+std::atomic<bool> trackerRunning(true);
 
-void sendStreamersList(int clientSocket)
+static int createListener(int port)
 {
-  while (true)
+  int socketFd = socket(AF_INET, SOCK_STREAM, 0);
+  if (socketFd < 0)
   {
-    std::string clientList = "";
-    // Lock the mutex to safely access the shared streams vector
-    {
-      std::lock_guard<std::mutex> lock(streams_mutex);
-      clientList.clear();
-      for (auto &stream : streams)
-      {
-        if (stream.isAlive())
-        {
-          clientList += stream.encode() + "\t";
-        }
-      }
-    }
-    clientList += "\n";
-    std::cout << "Sending streamers list to " << clientSocket << std::endl;
-
-    ssize_t bytesSent = send(clientSocket, clientList.c_str(), clientList.length(), 0);
-    if (bytesSent < 0)
-    {
-      perror("Error sending data to client");
-      close(clientSocket); // Close the client socket
-      break;               // Exit the function instead of terminating the entire program
-    }
-    sleep(3);
+    perror("socket");
+    return -1;
   }
+  int reuse = 1;
+  if (setsockopt(socketFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0)
+    perror("SO_REUSEADDR");
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = INADDR_ANY;
+  if (bind(socketFd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0 ||
+      listen(socketFd, 20) < 0)
+  {
+    perror("bind/listen");
+    close(socketFd);
+    return -1;
+  }
+  return socketFd;
 }
 
-void handleClients()
+static bool sendAll(int socketFd, const std::string &message)
 {
-  int masterSocket = socket(AF_INET, SOCK_STREAM, 0);
-  if (masterSocket < 0)
+  size_t sent = 0;
+  while (sent < message.size())
   {
-    perror("Error creating socket");
-    exit(EXIT_FAILURE);
+    ssize_t result = send(socketFd, message.data() + sent, message.size() - sent, 0);
+    if (result <= 0)
+      return false;
+    sent += static_cast<size_t>(result);
   }
-
-  sockaddr_in masterAddr;
-  masterAddr.sin_family = AF_INET;
-  masterAddr.sin_port = htons(masterClientPort);
-  masterAddr.sin_addr.s_addr = INADDR_ANY;
-
-  if (bind(masterSocket, (sockaddr *)&masterAddr, sizeof(masterAddr)) < 0)
-  {
-    perror("Error binding socket");
-    exit(EXIT_FAILURE);
-  }
-
-  if (listen(masterSocket, 5) < 0)
-  {
-    perror("Error listening on socket");
-    exit(EXIT_FAILURE);
-  }
-
-  while (true)
-  {
-    sockaddr_in clientAddr;
-    socklen_t clientAddrSize = sizeof(clientAddr);
-    int clientSocket = accept(masterSocket, (sockaddr *)&clientAddr, &clientAddrSize);
-    if (clientSocket < 0)
-    {
-      perror("Error accepting client");
-      exit(EXIT_FAILURE);
-    }
-
-    std::thread T_clientThread(sendStreamersList, clientSocket);
-    T_clientThread.detach();
-  }
-  close(masterSocket);
+  return true;
 }
 
-void consumeServerData(std::stringstream &ss, const std::string &ipAddress, const int port)
+static void removeViewerFromAll(const std::string &viewer)
 {
-  while (true)
+  std::lock_guard<std::mutex> lock(streams_mutex);
+  for (auto &stream : streams)
+    stream.removeViewer(viewer.substr(0, viewer.find(':')),
+                        std::stoi(viewer.substr(viewer.find(':') + 1)));
+}
+
+static void handleReceiver(int socketFd, const std::string &viewerIp, int viewerPort)
+{
+  timeval timeout{};
+  timeout.tv_sec = 1;
+  setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+  char buffer[BUFFER_SIZE];
+  std::string pending;
+  const std::string viewer = viewerIp + ":" + std::to_string(viewerPort);
+  time_t lastListSent = 0;
+
+  while (trackerRunning)
   {
-    std::string allData = ss.str();
-    size_t pos = allData.find("\n");
-    if (pos != std::string::npos)
+    ssize_t received = recv(socketFd, buffer, sizeof(buffer), 0);
+    if (received > 0)
     {
-      std::string data = allData.substr(0, pos);
-      ss.str(allData.substr(pos + 1));
-      // check for heartbeat
-      if (data == "heartbeat")
+      pending.append(buffer, static_cast<size_t>(received));
+      size_t newline;
+      while ((newline = pending.find('\n')) != std::string::npos)
       {
-        std::lock_guard<std::mutex> lock(streams_mutex);
-        // std::cout << "Received heartbeat from " << ipAddress << ":" << port << std::endl;
-        for (auto &stream : streams)
+        std::string line = pending.substr(0, newline);
+        pending.erase(0, newline + 1);
+        if (line.rfind("WATCH\t", 0) == 0)
         {
-          if (stream.getIpAddress() == ipAddress && stream.getPort() == port)
+          std::string name = line.substr(6);
+          std::lock_guard<std::mutex> lock(streams_mutex);
+          for (auto &stream : streams)
           {
-            stream.resetHeartbeat();
-            break;
+            if (stream.getName() == name)
+              stream.addViewer(viewerIp, viewerPort);
           }
         }
-        continue;
-      }
-
-      StreamInfo incomingStream(data);
-
-      bool found = false;
-      std::lock_guard<std::mutex> lock(streams_mutex);
-      for (auto &stream : streams)
-      {
-        if (stream.getName() == incomingStream.getName())
+        else if (line.rfind("LEAVE\t", 0) == 0)
         {
-          found = true;
-          stream.setDescription(incomingStream.getDescription());
-          stream.setStreamingIpAddress(incomingStream.getStreamingIpAddress());
-          stream.setStreamingPort(incomingStream.getStreamingPort());
-          stream.resetHeartbeat();
-          stream.setIpAddress(ipAddress);
-          stream.setPort(port);
-          // std::cout << "Updated stream " << name << " from " << ipAddress << ":" << port << std::endl;
-          break;
+          std::string name = line.substr(6);
+          std::lock_guard<std::mutex> lock(streams_mutex);
+          for (auto &stream : streams)
+          {
+            if (stream.getName() == name)
+              stream.removeViewer(viewerIp, viewerPort);
+          }
         }
       }
+    }
+    else if (received == 0)
+      break;
+    else if (errno != EAGAIN && errno != EWOULDBLOCK)
+      break;
 
-      if (!found)
+    time_t now = time(NULL);
+    if (now != lastListSent)
+    {
+      std::string list;
       {
-        incomingStream.setIpAddress(ipAddress);
-        incomingStream.setPort(port);
-        // std::cout << "Added stream " << name << " from " << ipAddress << ":" << port << std::endl;
-        streams.push_back(incomingStream);
+        std::lock_guard<std::mutex> lock(streams_mutex);
+        for (auto &stream : streams)
+          if (stream.isAlive())
+            list += stream.encode() + "\t";
+      }
+      list += "\n";
+      if (!sendAll(socketFd, list))
+        break;
+      lastListSent = now;
+    }
+  }
+
+  removeViewerFromAll(viewer);
+  close(socketFd);
+  std::cout << "Receiver disconnected: " << viewer << std::endl;
+}
+
+static void handleClients()
+{
+  int listener = createListener(masterClientPort);
+  if (listener < 0)
+    return;
+  std::cout << "Receiver port " << masterClientPort << " listening" << std::endl;
+
+  while (trackerRunning)
+  {
+    sockaddr_in peer{};
+    socklen_t peerSize = sizeof(peer);
+    int socketFd = accept(listener, reinterpret_cast<sockaddr *>(&peer), &peerSize);
+    if (socketFd < 0)
+      continue;
+    const std::string ip = inet_ntoa(peer.sin_addr);
+    int port = ntohs(peer.sin_port);
+    std::thread receiverThread(handleReceiver, socketFd, ip, port);
+    receiverThread.detach();
+  }
+  close(listener);
+}
+
+static void removeServer(const std::string &ip, int port)
+{
+  std::lock_guard<std::mutex> lock(streams_mutex);
+  streams.erase(std::remove_if(streams.begin(), streams.end(),
+                               [&ip, &port](const StreamInfo &stream) {
+                                 return stream.getIpAddress() == ip &&
+                                        stream.getPort() == port;
+                               }),
+                streams.end());
+}
+
+static void handleServerData(int socketFd, const std::string &ip, int port)
+{
+  timeval timeout{};
+  timeout.tv_sec = 1;
+  setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+  char buffer[BUFFER_SIZE];
+  std::string pending;
+  while (trackerRunning)
+  {
+    ssize_t received = recv(socketFd, buffer, sizeof(buffer), 0);
+    if (received > 0)
+    {
+      pending.append(buffer, static_cast<size_t>(received));
+      size_t newline;
+      while ((newline = pending.find('\n')) != std::string::npos)
+      {
+        std::string line = pending.substr(0, newline);
+        pending.erase(0, newline + 1);
+        if (line == "heartbeat")
+        {
+          std::lock_guard<std::mutex> lock(streams_mutex);
+          for (auto &stream : streams)
+            if (stream.getIpAddress() == ip && stream.getPort() == port)
+              stream.resetHeartbeat();
+        }
+        else
+        {
+          StreamInfo incoming(line);
+          if (incoming.getName().empty())
+            continue;
+          std::lock_guard<std::mutex> lock(streams_mutex);
+          bool found = false;
+          for (auto &stream : streams)
+          {
+            if (stream.getName() == incoming.getName())
+            {
+              found = true;
+              stream.setDescription(incoming.getDescription());
+              stream.setStreamingIpAddress(incoming.getStreamingIpAddress());
+              stream.setStreamingPort(incoming.getStreamingPort());
+              stream.setIpAddress(ip);
+              stream.setPort(port);
+              stream.resetHeartbeat();
+              break;
+            }
+          }
+          if (!found)
+          {
+            incoming.setIpAddress(ip);
+            incoming.setPort(port);
+            streams.push_back(incoming);
+          }
+        }
       }
     }
-    else
-    {
+    else if (received == 0)
       break;
-    }
-  }
-}
-
-void handleServerData(int serverSocket, const std::string &ipAddress, const uint16_t port){
-  std::stringstream ss;
-  char buffer[BUFFER_SIZE + 1];
-  while(true){
-    int bytesReceived = recv(serverSocket, buffer, BUFFER_SIZE, 0);
-    if (bytesReceived < 0)
-    {
-      perror("Error receiving data from server");
-      exit(EXIT_FAILURE);
-    }
-    if (bytesReceived == 0)
-    {
-      close(serverSocket);
-      std::cout << "Server disconnected: " << ipAddress << ":" << port << std::endl;
+    else if (errno != EAGAIN && errno != EWOULDBLOCK)
       break;
-    }
-    buffer[bytesReceived] = '\0';
+  }
 
-    // std::cout << "Received: " << buffer << " from " << ipAddress << ":" << port << std::endl;
-    ss << buffer;
-    consumeServerData(ss, ipAddress, port);
+  removeServer(ip, port);
+  close(socketFd);
+  std::cout << "Sender disconnected: " << ip << ":" << port << std::endl;
+}
+
+static void handleServers()
+{
+  int listener = createListener(masterServerPort);
+  if (listener < 0)
+    return;
+  std::cout << "Sender port " << masterServerPort << " listening" << std::endl;
+  while (trackerRunning)
+  {
+    sockaddr_in peer{};
+    socklen_t peerSize = sizeof(peer);
+    int socketFd = accept(listener, reinterpret_cast<sockaddr *>(&peer), &peerSize);
+    if (socketFd < 0)
+      continue;
+    const std::string ip = inet_ntoa(peer.sin_addr);
+    int port = ntohs(peer.sin_port);
+    std::thread serverThread(handleServerData, socketFd, ip, port);
+    serverThread.detach();
+  }
+  close(listener);
+}
+
+static void pruneStreams()
+{
+  while (trackerRunning)
+  {
+    std::this_thread::sleep_for(std::chrono::seconds(2));
+    std::lock_guard<std::mutex> lock(streams_mutex);
+    streams.erase(std::remove_if(streams.begin(), streams.end(),
+                                 [](const StreamInfo &stream) {
+                                   return !stream.isAlive();
+                                 }),
+                  streams.end());
   }
 }
 
-void handleServers()
+static void printTrackerHelp(const char *program)
 {
-  int masterSocket = socket(AF_INET, SOCK_STREAM, 0);
-  if (masterSocket < 0)
-  {
-    perror("Error creating socket");
-    exit(EXIT_FAILURE);
-  }
-
-  sockaddr_in masterAddr;
-  masterAddr.sin_family = AF_INET;
-  masterAddr.sin_port = htons(masterServerPort);
-  masterAddr.sin_addr.s_addr = INADDR_ANY;
-
-  if (bind(masterSocket, (sockaddr *)&masterAddr, sizeof(masterAddr)) < 0)
-  {
-    perror("Error binding socket");
-    exit(EXIT_FAILURE);
-  }
-
-  if (listen(masterSocket, 5) < 0)
-  {
-    perror("Error listening on socket");
-    exit(EXIT_FAILURE);
-  }
-
-
-  std::stringstream ss;
-
-  while (true)
-  {
-    sockaddr_in serverAddr;
-    socklen_t serverAddrSize = sizeof(serverAddr);
-    int serverSocket = accept(masterSocket, (sockaddr *)&serverAddr, &serverAddrSize);
-    if (serverSocket < 0)
-    {
-      perror("Error accepting server");
-      exit(EXIT_FAILURE);
-    }
-
-    const std::string serverIp = inet_ntoa(serverAddr.sin_addr);
-    const uint16_t serverPort = ntohs(serverAddr.sin_port);
-
-    std::cout << "Connected to server " << serverIp << ":" << serverPort << std::endl;
-
-    std::thread T_handleServerData(handleServerData, serverSocket, serverIp, serverPort);
-    T_handleServerData.detach();
-  }
+  std::cout << "Usage: " << program << " [--help]\n"
+               "Runs the tracker directory. Sender registration listens on TCP "
+               "23007; receiver lists and watch/leave messages use TCP 23008.\n"
+               "Commands while running:\n"
+               "  help  Show this help\n"
+               "  list  List live stations and viewer counts\n"
+               "  exit  Stop the tracker\n"
+               "Use --help or help to display this message."
+            << std::endl;
 }
 
-int main()
+int main(int argc, char *argv[])
 {
-  std::thread T_clientThread(handleClients);
-  std::thread T_serverThread(handleServers);
+  if (argc == 2 &&
+      (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h" ||
+       std::string(argv[1]) == "help"))
+  {
+    printTrackerHelp(argv[0]);
+    return 0;
+  }
+  if (argc != 1)
+  {
+    printTrackerHelp(argv[0]);
+    return 1;
+  }
 
-  std::string input;
+  std::thread clientThread(handleClients);
+  std::thread serverThread(handleServers);
+  std::thread cleanupThread(pruneStreams);
+
   std::cout << "Tracker is running" << std::endl;
-  std::cout << "Type 'list' to list all streams" << std::endl;
-  std::cout << "Type 'exit' to quit" << std::endl;
-  while (true)
+  std::cout << "Sender port: " << masterServerPort << "; receiver port: " << masterClientPort << std::endl;
+  std::cout << "Commands: help, list, exit" << std::endl;
+  std::string input;
+  while (std::getline(std::cin, input))
   {
-    std::cin >> input;
     if (input == "exit")
-    {
       break;
+    if (input == "help")
+    {
+      printTrackerHelp(argv[0]);
+      continue;
     }
-    else if (input == "list")
+    if (input == "list")
     {
       std::lock_guard<std::mutex> lock(streams_mutex);
-      std::cout << "List of all streams:" << std::endl;
-      std::cout << "Name Description Viewers IP:Port Alive StreamingIP:Port" << std::endl;
+      std::cout << "Name\tDescription\tViewers\tStreamingIP:Port\tAlive" << std::endl;
       for (auto &stream : streams)
-      {
-        std::cout << stream.getName() << "\t" << stream.getDescription() << "\t" << stream.getNumOfViewers() << "\t" << stream.getIpAddress() << ":" << stream.getPort() << "\t" << std::boolalpha << stream.isAlive() << "\t" << stream.getStreamingIpAddress() << ":" << stream.getStreamingPort() << std::endl;
-      }
+        std::cout << stream.getName() << "\t" << stream.getDescription() << "\t"
+                  << stream.getNumOfViewers() << "\t"
+                  << stream.getStreamingIpAddress() << ":" << stream.getStreamingPort()
+                  << "\t" << (stream.isAlive() ? "true" : "false") << std::endl;
+    }
+    else if (!input.empty())
+    {
+      std::cout << "Unknown command: " << input << " (type 'help' for commands)"
+                << std::endl;
     }
   }
 
-  T_serverThread.detach();
-  T_clientThread.detach();
+  trackerRunning = false;
+  clientThread.detach();
+  serverThread.detach();
+  cleanupThread.detach();
   return 0;
 }

@@ -1,311 +1,397 @@
-#include <iostream>
-#include <cstring>
-#include <unistd.h>
-#include <arpa/inet.h>
 #include <gtk/gtk.h>
-#include <thread>
-#include <string>
-#include <sys/types.h>
-#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <netinet/in.h>
-#include <cstdlib>
-#include <set>
-#include <sstream>
-#include <memory>
-#include <mutex>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <unistd.h>
+
 #include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <cerrno>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
 #include <vector>
+#include <memory>
+
 #include "streaminfo.cpp"
 #include "src/VideoDataFeedManager.cpp"
 
-#define BUFFER_SIZE 1024
+#define BUFFER_SIZE 4096
+
 std::mutex streamsMutex;
-std::vector<std::shared_ptr<StreamInfo>> streams; // List of all streams
+std::vector<std::shared_ptr<StreamInfo>> streams;
+std::mutex trackerMutex;
+int trackerSocket = -1;
+std::string selectedStation;
+GtkWidget *playerPopup = nullptr;
+std::vector<GtkWidget *> showButtons;
+std::string receiverName;
 
+static void printReceiverHelp(const char *program)
+{
+  std::cout << "Usage: " << program
+            << " <tracker_ip> <tracker_port> [receiver_name]\n"
+               "Connect to the tracker and open the stream-selection window.\n"
+               "Click a station, then click Show to watch it. Close the watching "
+               "window to stop playback.\n"
+               "If receiver_name is omitted, a unique host-and-process name is used.\n"
+               "Use --help or help to display this message."
+            << std::endl;
+}
 
-void consumeTrackerData(std::stringstream& ss){
-  while(true){
-    std::string allData = ss.str();
-    size_t pos = allData.find("\n");
-    if (pos != std::string::npos){
-      std::string data = allData.substr(0, pos);
-      ss.str(allData.substr(pos+1));
+static std::string makeDefaultReceiverName()
+{
+  char hostname[256] = {};
+  if (gethostname(hostname, sizeof(hostname) - 1) != 0 || hostname[0] == '\0')
+    std::strncpy(hostname, "unknown-host", sizeof(hostname) - 1);
+  return "Receiver-" + std::string(hostname) + "-" + std::to_string(getpid());
+}
 
-      std::istringstream iss(data);
-      std::string line;
-      {
-        std::lock_guard<std::mutex> lock(streamsMutex);
-        while (std::getline(iss, line, '\t'))
-        {
-          std::shared_ptr<StreamInfo> stream = std::make_shared<StreamInfo>(line);
-          bool found = false;
-          for (auto &s : streams)
-          {
-            if (s->getName() == stream->getName())
-            {
-              s->resetHeartbeat();
-              s->setIpAddress(stream->getIpAddress());
-              s->setPort(stream->getPort());
-              s->setStreamingIpAddress(stream->getStreamingIpAddress());
-              s->setStreamingPort(stream->getStreamingPort());
-              s->setDescription(stream->getDescription());
-              found = true;
-              return;
-            }
-          }
-          if (!found)
-          {
-            streams.push_back(stream);
-          }
-        }
-      }
-      sleep(6);
-    }
-    else{
-      break;
-    }
+static void setShowButtonsEnabled(bool enabled)
+{
+  for (GtkWidget *button : showButtons)
+    gtk_widget_set_sensitive(button, enabled);
+}
+
+static void on_show_button_destroy(GtkWidget *button, gpointer)
+{
+  showButtons.erase(std::remove(showButtons.begin(), showButtons.end(), button),
+                    showButtons.end());
+}
+
+static bool sendAll(int socketFd, const std::string &message)
+{
+  size_t sent = 0;
+  while (sent < message.size())
+  {
+    ssize_t result = send(socketFd, message.data() + sent, message.size() - sent, 0);
+    if (result <= 0)
+      return false;
+    sent += static_cast<size_t>(result);
+  }
+  return true;
+}
+
+static void sendTrackerControl(const std::string &line)
+{
+  std::lock_guard<std::mutex> lock(trackerMutex);
+  if (trackerSocket >= 0)
+  {
+    if (!sendAll(trackerSocket, line + "\n"))
+      std::cerr << "Could not send viewer update" << std::endl;
   }
 }
 
-void handleTracker(const std::string& ip_address, const int port){
-  int sockfd;
-  struct sockaddr_in server_addr;
-
-  // Create socket
-  sockfd = socket(AF_INET, SOCK_STREAM, 0);
-  if (sockfd < 0)
+static void consumeTrackerData(std::string &pending)
+{
+  size_t newline;
+  while ((newline = pending.find('\n')) != std::string::npos)
   {
-    perror("Failed to create socket");
-    exit(EXIT_FAILURE);
+    std::string line = pending.substr(0, newline);
+    pending.erase(0, newline + 1);
+
+    std::vector<std::shared_ptr<StreamInfo>> updated;
+    std::istringstream stations(line);
+    std::string encoded;
+    while (std::getline(stations, encoded, '\t'))
+    {
+      if (encoded.empty())
+        continue;
+      try
+      {
+        StreamInfo parsed(encoded);
+        if (!parsed.getName().empty())
+          updated.push_back(std::make_shared<StreamInfo>(parsed));
+      }
+      catch (const std::exception &error)
+      {
+        std::cerr << "Skipping malformed station entry: " << error.what() << std::endl;
+      }
+    }
+
+    std::lock_guard<std::mutex> lock(streamsMutex);
+    streams = updated;
   }
+}
 
-  // Set up the server address
-  memset(&server_addr, 0, sizeof(server_addr));
-  server_addr.sin_family = AF_INET;
-  server_addr.sin_port = htons(port);
-  server_addr.sin_addr.s_addr = inet_addr(ip_address.c_str());
-
-  // Connect to server
-  if (connect(sockfd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0)
-  {
-    perror("Failed to connect to tracker");
-    exit(EXIT_FAILURE);
-  }
-
-  std::cout << "Connected to tracker" << std::endl;
-  // print my port
-  struct sockaddr_in sin;
-  socklen_t len = sizeof(sin);
-  if (getsockname(sockfd, (struct sockaddr *)&sin, &len) == -1)
-    perror("getsockname");
-  else
-    printf("My port number is %d\n", ntohs(sin.sin_port));
-
-  // get the list of streams in a loop and update the list of streams
-
-  std::stringstream ss;
-
+static void handleTracker(const std::string &ipAddress, int port)
+{
   while (true)
   {
-    char buffer[BUFFER_SIZE+1];
-    int bytesReceived = recv(sockfd, buffer, BUFFER_SIZE, 0);
-    if (bytesReceived <= 0)
+    int socketFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (socketFd < 0)
     {
-      std::cout << "Trying again in 6 seconds, fucked" << std::endl;
-      perror("Error receiving data from tracker");
-      sleep(6);
+      std::this_thread::sleep_for(std::chrono::seconds(2));
       continue;
     }
-    
-    buffer[bytesReceived] = '\0';
 
-    ss << buffer;
-    consumeTrackerData(ss);
+    sockaddr_in trackerAddr{};
+    trackerAddr.sin_family = AF_INET;
+    trackerAddr.sin_port = htons(port);
+    if (inet_pton(AF_INET, ipAddress.c_str(), &trackerAddr.sin_addr) <= 0)
+    {
+      close(socketFd);
+      std::cerr << "Invalid tracker IP: " << ipAddress << std::endl;
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      continue;
+    }
+
+    if (connect(socketFd, reinterpret_cast<sockaddr *>(&trackerAddr),
+                sizeof(trackerAddr)) < 0)
+    {
+      close(socketFd);
+      std::cerr << "Tracker unavailable; retrying on " << ipAddress << ":" << port << std::endl;
+      std::this_thread::sleep_for(std::chrono::seconds(2));
+      continue;
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(trackerMutex);
+      trackerSocket = socketFd;
+    }
+    std::cout << "Receiver '" << receiverName << "' connected to tracker "
+              << ipAddress << ":" << port << std::endl;
+
+    std::string pending;
+    char buffer[BUFFER_SIZE];
+    while (true)
+    {
+      ssize_t received = recv(socketFd, buffer, sizeof(buffer), 0);
+      if (received > 0)
+      {
+        pending.append(buffer, static_cast<size_t>(received));
+        consumeTrackerData(pending);
+      }
+      else
+      {
+        break;
+      }
+    }
+
+    {
+      std::lock_guard<std::mutex> lock(trackerMutex);
+      trackerSocket = -1;
+    }
+    close(socketFd);
+    std::cerr << "Disconnected from tracker; reconnecting" << std::endl;
   }
 }
 
-void on_show_button_clicked(GtkWidget *widget, gpointer user_data)
+static std::shared_ptr<StreamInfo> findStation(const std::string &name)
 {
-  int *index = (int *)(user_data);
-  std::shared_ptr<StreamInfo> stream = streams[*index];
-
-  VideoDataFeedManager::start(stream);
-  
-  // For demonstration purposes, let's create a static message.
-  std::string message = "Message from stream: " + stream->getName(); // Adjust as necessary
-
-  // Create a new popup to show the message
-  GtkWidget *message_popup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(message_popup), "Stream Message");
-  gtk_window_set_default_size(GTK_WINDOW(message_popup), 250, 100);
-  g_signal_connect(message_popup, "destroy", G_CALLBACK(VideoDataFeedManager::stop), NULL);
-
-  GtkWidget *message_label = gtk_label_new(message.c_str());
-  gtk_container_add(GTK_CONTAINER(message_popup), message_label);
-
-  gtk_widget_show_all(message_popup);
-}
-
-void on_widget_destroyed_data_deletion(GtkWidget *widget, gpointer user_data)
-{
-  int *index = (int *)(user_data);
-  delete index;
-}
-void on_row_selected(GtkListBox *listbox, gpointer user_data)
-{
-  int* index = (int*) user_data;
-
-  if (*index >= streams.size())
+  std::lock_guard<std::mutex> lock(streamsMutex);
+  for (const auto &stream : streams)
   {
-    std::cout << "Index out of bounds" << std::endl;
-    return;
+    if (stream->getName() == name)
+      return stream;
   }
-  std::shared_ptr<StreamInfo> stream = streams[*index];
-  if(stream == NULL) {
-    std::cout << "Stream is null" << std::endl;
+  return nullptr;
+}
+
+static void on_player_popup_destroy(GtkWidget *widget, gpointer)
+{
+  if (playerPopup != widget)
     return;
+
+  playerPopup = nullptr;
+  if (!selectedStation.empty())
+  {
+    sendTrackerControl("LEAVE\t" + selectedStation);
+    selectedStation.clear();
   }
-  else {
-    std::cout << "Stream is not null" << std::endl;
-    std::cout << stream->encode() << std::endl;
-    std::cout << "not null" << std::endl;
+  VideoDataFeedManager::stop();
+  setShowButtonsEnabled(true);
+}
+
+static gboolean monitorPlayerPopup(gpointer)
+{
+  if (playerPopup && !VideoDataFeedManager::isRunning())
+    gtk_widget_destroy(playerPopup);
+  return G_SOURCE_CONTINUE;
+}
+
+static void on_show_button_clicked(GtkWidget *, gpointer userData)
+{
+  if (playerPopup)
+    return;
+
+  const char *name = static_cast<const char *>(userData);
+  if (!name)
+    return;
+
+  std::shared_ptr<StreamInfo> stream = findStation(name);
+  if (!stream)
+  {
+    std::cerr << "Station disappeared before playback started" << std::endl;
+    return;
   }
 
-  // Create a new popup window
+  if (!selectedStation.empty())
+    sendTrackerControl("LEAVE\t" + selectedStation);
+
+  VideoDataFeedManager::stop();
+  VideoDataFeedManager::start(stream, receiverName);
+  selectedStation = stream->getName();
+  sendTrackerControl("WATCH\t" + selectedStation);
+
+  playerPopup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
+  gtk_window_set_title(GTK_WINDOW(playerPopup),
+                       ("Watching " + stream->getName() + " - " +
+                        receiverName).c_str());
+  gtk_window_set_default_size(GTK_WINDOW(playerPopup), 360, 140);
+  GtkWidget *label = gtk_label_new(
+      ("Playing live video: " + stream->getName() +
+       "\nClose this window to stop playback.").c_str());
+  gtk_container_add(GTK_CONTAINER(playerPopup), label);
+  g_signal_connect(playerPopup, "destroy",
+                   G_CALLBACK(on_player_popup_destroy), nullptr);
+  setShowButtonsEnabled(false);
+  gtk_widget_show_all(playerPopup);
+}
+
+static void on_row_selected(GtkListBox *, GtkListBoxRow *row, gpointer)
+{
+  if (!row)
+    return;
+  GtkWidget *nameWidget = gtk_bin_get_child(GTK_BIN(row));
+  if (!nameWidget)
+    return;
+  const char *name = gtk_label_get_text(GTK_LABEL(nameWidget));
+  if (!name)
+    return;
+  std::shared_ptr<StreamInfo> stream = findStation(name);
+  if (!stream)
+    return;
+
   GtkWidget *popup = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(popup), "Stream Details");
-  gtk_window_set_default_size(GTK_WINDOW(popup), 250, 150);
+  gtk_window_set_title(GTK_WINDOW(popup),
+                       ("Stream Details - " + receiverName).c_str());
+  gtk_window_set_default_size(GTK_WINDOW(popup), 320, 180);
 
-  // Vertical box to contain the details and button
-  GtkWidget *vbox_popup = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
-  gtk_container_add(GTK_CONTAINER(popup), vbox_popup);
+  GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
+  gtk_container_set_border_width(GTK_CONTAINER(vbox), 12);
+  gtk_container_add(GTK_CONTAINER(popup), vbox);
 
+  gtk_box_pack_start(GTK_BOX(vbox),
+                     gtk_label_new(("Name: " + stream->getName()).c_str()),
+                     false, false, 0);
+  gtk_box_pack_start(GTK_BOX(vbox),
+                     gtk_label_new(("Description: " + stream->getDescription()).c_str()),
+                     false, false, 0);
+  gtk_box_pack_start(GTK_BOX(vbox),
+                     gtk_label_new(("Multicast: " + stream->getStreamingIpAddress() + ":" +
+                                    std::to_string(stream->getStreamingPort())).c_str()),
+                     false, false, 0);
 
-  // Create labels for the name and description
-  GtkWidget *name_label = gtk_label_new(("Name: " + stream->getName()).c_str());
-  GtkWidget *desc_label = gtk_label_new(("Description: " + stream->getDescription()).c_str()); // Assuming getDescription exists
-  gtk_box_pack_start(GTK_BOX(vbox_popup), name_label, 0, 0, 0);
-  gtk_box_pack_start(GTK_BOX(vbox_popup), desc_label, 0, 0, 0);
-
-  // Create a "Show" button
-  GtkWidget *show_button = gtk_button_new_with_label("Show");
-  int* index2 = new int(*index);
-  g_signal_connect(show_button, "clicked", G_CALLBACK(on_show_button_clicked), index2);
-  g_signal_connect(show_button, "destroy", G_CALLBACK(on_widget_destroyed_data_deletion), index2);
-  gtk_box_pack_start(GTK_BOX(vbox_popup), show_button, 0, 0, 0);
-
-  // Show the popup and its child widgets
+  GtkWidget *show = gtk_button_new_with_label("Show");
+  g_object_set_data_full(G_OBJECT(show), "station-name",
+                         g_strdup(stream->getName().c_str()), g_free);
+  g_signal_connect(show, "clicked", G_CALLBACK(on_show_button_clicked),
+                   g_object_get_data(G_OBJECT(show), "station-name"));
+  g_signal_connect(show, "destroy", G_CALLBACK(on_show_button_destroy), nullptr);
+  showButtons.push_back(show);
+  gtk_widget_set_sensitive(show, playerPopup == nullptr);
+  gtk_box_pack_start(GTK_BOX(vbox), show, false, false, 0);
   gtk_widget_show_all(popup);
 }
 
-
-void populateListbox(GtkWidget *listbox)
+static void populateListbox(GtkWidget *listbox)
 {
-  GList *children, *iter;
-
-  children = gtk_container_get_children(GTK_CONTAINER(listbox));
-  for (iter = children; iter != NULL; iter = g_list_next(iter))
+  GList *children = gtk_container_get_children(GTK_CONTAINER(listbox));
+  for (GList *iter = children; iter; iter = iter->next)
     gtk_widget_destroy(GTK_WIDGET(iter->data));
   g_list_free(children);
 
   std::lock_guard<std::mutex> lock(streamsMutex);
-  for (int i = 0; i < streams.size(); i++)
+  streams.erase(std::remove_if(streams.begin(), streams.end(),
+                               [](const std::shared_ptr<StreamInfo> &stream) {
+                                 return !stream->isAlive();
+                               }),
+                streams.end());
+
+  for (const auto &stream : streams)
   {
-    if(!streams[i]->isAlive()) continue;
-    std::cout << "gtk --- " << streams[i]->encode() << std::endl;
     GtkWidget *row = gtk_list_box_row_new();
-    GtkWidget *label = gtk_label_new(streams[i]->getName().c_str()); // Assuming your StreamInfo has a toString method
+    GtkWidget *label = gtk_label_new(stream->getName().c_str());
     gtk_container_add(GTK_CONTAINER(row), label);
     gtk_list_box_insert(GTK_LIST_BOX(listbox), row, -1);
-
-    // Connect the row to the "on_row_selected" callback
-    int *index = new int(i);
-    std::cout << "index: " << index << std::endl;
-    g_signal_connect(row, "activate", G_CALLBACK(on_row_selected), index);
-    g_signal_connect(row, "destroy", G_CALLBACK(on_widget_destroyed_data_deletion), index);
-
-    gtk_widget_show(row);
-    gtk_widget_show(label);
-    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), TRUE);
   }
+  gtk_widget_show_all(listbox);
 }
 
-gboolean updateListBox(gpointer user_data)
+static gboolean updateListBox(gpointer userData)
 {
-  GtkWidget *listbox = (GtkWidget *)user_data;
-  populateListbox(listbox);
-  return TRUE; // This ensures that the timeout function gets called repeatedly
+  populateListbox(GTK_WIDGET(userData));
+  return TRUE;
 }
 
-void on_refresh_clicked(GtkWidget *widget, gpointer user_data)
+static void handleGTK(int *argc, char ***argv)
 {
-  GtkWidget *listbox = (GtkWidget *)user_data;
-  populateListbox(GTK_WIDGET(listbox));
-}
-
-void handleGTK(int argc, char *argv[]){
-  gtk_init(&argc, &argv);
+  gtk_init(argc, argv);
   GtkWidget *window = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-  gtk_window_set_title(GTK_WINDOW(window), "Select Stream");
-  gtk_window_set_default_size(GTK_WINDOW(window), 300, 400);
+  gtk_window_set_title(GTK_WINDOW(window),
+                       ("Select Stream - " + receiverName).c_str());
+  gtk_window_set_default_size(GTK_WINDOW(window), 420, 450);
 
   GtkWidget *vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 5);
   gtk_container_add(GTK_CONTAINER(window), vbox);
-
   GtkWidget *listbox = gtk_list_box_new();
-  gtk_box_pack_start(GTK_BOX(vbox), listbox, 1, 1, 0);
-
-  GtkWidget *refreshButton = gtk_button_new_with_label("Refresh");
-  g_signal_connect(refreshButton, "clicked", G_CALLBACK(on_refresh_clicked), listbox);
-  gtk_box_pack_start(GTK_BOX(vbox), refreshButton, 0, 0, 0);
-
-  g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), NULL);
+  gtk_box_pack_start(GTK_BOX(vbox), listbox, true, true, 0);
+  g_signal_connect(listbox, "row-selected", G_CALLBACK(on_row_selected), nullptr);
+  g_signal_connect(window, "destroy", G_CALLBACK(gtk_main_quit), nullptr);
 
   gtk_widget_show_all(window);
   updateListBox(listbox);
-  g_timeout_add_seconds(6, updateListBox, listbox);
+  g_timeout_add_seconds(2, updateListBox, listbox);
+  g_timeout_add(500, monitorPlayerPopup, nullptr);
   gtk_main();
 }
 
-int main( int argc, char *argv[] )
+int main(int argc, char *argv[])
 {
-
-  if (argc != 3)
+  if (argc == 2 &&
+      (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h" ||
+       std::string(argv[1]) == "help"))
   {
-    std::cerr << "Usage: " << argv[0] << " <Tracker IP> <port>" << std::endl;
-    return -1;
+    printReceiverHelp(argv[0]);
+    return 0;
   }
 
-  std::string ip_address = argv[1];
-  int port = atoi(argv[2]);
-
-  std::thread trackerThread(handleTracker, ip_address, port);
-  std::thread gtkThread(handleGTK, argc, argv);
-
-  std::string input;
-  std::cout << "Receiver is running" << std::endl;
-  std::cout << "Type 'list' to list all streams" << std::endl;
-  std::cout << "Type 'exit' to quit" << std::endl;
-  while (true)
+  if (argc < 3 || argc > 4)
   {
-    std::cin >> input;
-    if (input == "exit")
-    {
-      break;
-    }
-    else if (input == "list")
-    {
-      std::lock_guard<std::mutex> lock(streamsMutex);
-      std::cout << "List of all streams:" << std::endl;
-      std::cout << "Name Description Viewers IP:Port Alive StreamingIP:Port" << std::endl;
-      for (auto &stream : streams)
-      {
-        std::cout << stream->getName() << "\t" << stream->getDescription() << "\t" << stream->getNumOfViewers() << "\t" << stream->getIpAddress() << ":" << stream->getPort() << "\t" << std::boolalpha << stream->isAlive() << "\t" << stream->getStreamingIpAddress() << ":" << stream->getStreamingPort() << std::endl;
-      }
-    }
+    printReceiverHelp(argv[0]);
+    return 1;
   }
 
+  receiverName = argc == 4 && argv[3][0] != '\0'
+                     ? argv[3]
+                     : makeDefaultReceiverName();
+  std::cout << "Receiver identity: " << receiverName << std::endl;
+
+  std::string trackerIp = argv[1];
+  int trackerPort = 0;
+  try
+  {
+    trackerPort = std::stoi(argv[2]);
+  }
+  catch (...)
+  {
+    std::cerr << "Invalid tracker port" << std::endl;
+    return 1;
+  }
+
+  std::thread trackerThread(handleTracker, trackerIp, trackerPort);
   trackerThread.detach();
-  gtkThread.detach();
+  handleGTK(&argc, &argv);
+  VideoDataFeedManager::stop();
+  if (!selectedStation.empty())
+  {
+    sendTrackerControl("LEAVE\t" + selectedStation);
+  }
   return 0;
 }
